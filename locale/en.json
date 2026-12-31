@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Automatic handoff",
+    "description": "Select 自动交接 in a new session. Resume by task ID from DSH storage without adding project files. At the threshold, actionable work continues with the same model and directory, without compaction. Verified handoffs archive the original session. Only the conversation you are viewing switches to its successor. Continuations are unlimited by default and consume credits. Plan mode, stalled work and pending decisions pause automation."
+  }
+}

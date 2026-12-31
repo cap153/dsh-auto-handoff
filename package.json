@@ -1,0 +1,27 @@
+{
+  "name": "@local/dsh-auto-handoff",
+  "version": "1.1.3",
+  "description": "A coding preset that hands work to a fresh DSH session without context compaction.",
+  "private": true,
+  "type": "module",
+  "engines": { "dsh": "^0.4.0-rc.2" },
+  "exports": {
+    ".": "./relay.js",
+    "./preset": "./index.js",
+    "./preset/v5": "./src/v5/index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["relay.js", "index.js", "src/v5/*.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.21.0",
+    "zod": "4.6.7"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-workspace", "@deepseek-ai/dsh-client-ui-conversation"] }
+  },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
