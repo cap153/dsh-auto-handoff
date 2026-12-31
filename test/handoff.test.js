@@ -31,6 +31,43 @@ test('completion and failure do not close a new direct task',()=>{
     assert.equal(guard(next,'write',{file_path:'a'}),undefined);assert.ok(!next.ref && !next.rounds)
   }
 })
+
+test('three turns share one step budget even after a terminal task and a projection reload', () => {
+  for (const terminal of [{}, { final: true }, { completed: true }, { failed: true, unsafe: true }]) {
+    let s = user('first')
+    const advance = n => { for (let i = 0; i < n; i++) s = tick(s, 'step/end') }
+    const nextTurn = () => {
+      s = tick(s, 'turn/end', { reason: { kind: 'completed' } })
+      s = user('new', tick(s, 'turn/start', {}))
+    }
+    advance(30)
+    s = { ...s, ...terminal, ref, projects: ['A'] }
+    nextTurn()
+    assert.ok(!s.ref && !s.projects && !s.failed && !s.final && !s.completed)
+    advance(30)
+    nextTurn()
+    advance(13)
+    assert.equal(s.steps, 73)
+    assert.equal(notice(s).source.phase, 'warn')
+    advance(5)
+    assert.equal(notice(s).source.phase, 'work')
+    assert.equal(projection.init().steps, 0)
+  }
+})
+test('a warning belongs to the current task, not the next direct request', () => {
+  for (const [steps, tokens] of [[73, 0], [2, 162000]]) {
+    const before = { ...user('first'), steps }
+    const warned = tick(before, 'user/message', notice(before, tokens))
+    assert.equal(notice(warned, tokens), undefined)
+    const end = tick(tick(warned, 'step/end'), 'turn/end', { reason: { kind: 'completed' } })
+    const next = user('second', tick(end, 'turn/start'))
+    assert.equal(next.steps, steps + 1)
+    assert.ok(guard(next, saveTool, args), 'no early save on the previous warning')
+    assert.equal(notice(next, tokens).source.phase, 'warn')
+    if (tokens) assert.equal(notice(next, 0), undefined)
+  }
+})
+
 test('plan and owner checks',()=>{
   const plan=tick(start,'plan/mode',{active:true})
   assert.ok(guard(plan,saveTool,args));assert.equal(notice(plan).source.phase,'final')

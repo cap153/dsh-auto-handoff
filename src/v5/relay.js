@@ -57,7 +57,7 @@ function offerLoadOnly(target, signal) {
 }
 
 export function createRelay(ctx, progress, table, signal, store) {
-  const starting = new Set(), busy = new Map(), leases = new Map(), pending = new Map()
+  const starting = new Map(), busy = new Map(), leases = new Map(), pending = new Map()
   const stateOf = agent => progress.stateOf(agent.session)
   const { workspaceRegistry: registry, workingDirectory: directory, sessionController: sessions } = ctx
   const warn = (error, phase = '启动复核') => ctx.logger.warn(`自动交接未完成。${admissionDiagnostic(error, phase)}。请检查会话，确认未在运行后再手动接手。`)
@@ -144,7 +144,7 @@ export function createRelay(ctx, progress, table, signal, store) {
     check(isDeepStrictEqual(link, pair.link), 'LINK')
     check(sameModel(model, pair.model), 'MODEL')
     checkPair(pair, target)
-    const record = table.get(pair.source.id)
+    const record = table.get(pair.key)
     check(record?.target === target.id && record.ticket === link.ticket && record.stage === 'sent', 'RESERVATION')
     return pair
   }
@@ -209,18 +209,34 @@ export function createRelay(ctx, progress, table, signal, store) {
   }
   async function start(source, config) {
     const state = stateOf(source)
-    if (!state.settled || !state.outgoing || !canRelay(state, config) || starting.has(source.id) || table.get(source.id)) return
+    if (!state.settled || !state.outgoing || !canRelay(state, config)) return
+    const active = starting.get(source.id)
+    if (active) {
+      if (active.ticket === state.outgoing) return
+      // A later turn may finish while the old launch is still in storage or
+      // session creation. Wait for its lease cleanup, then recheck THIS ticket.
+      await active.done
+      if (stateOf(source).outgoing === state.outgoing) return start(source, config)
+      return
+    }
+    // Keep the original v1 row intact, including uncertain deliveries. A new
+    // ticket from a later turn gets its own durable, replay-safe reservation.
+    const first = table.get(source.id)
+    if (first?.ticket === state.outgoing) return
+    const key = first ? hash(JSON.stringify([source.id, state.outgoing])) : source.id
+    if (first && table.get(key)) return
     const area = location(source), permission = ctx.permissionPresets.current(source.session)
     check(permission && permission !== 'custom', 'PERMISSION')
-    starting.add(source.id)
+    const { promise, resolve: finished } = Promise.withResolvers()
+    starting.set(source.id, { ticket: state.outgoing, done: promise })
     let lease, dispatched = false
     try {
       lease = await acquire(area, state.ref.id, state.ref.revision)
-      const pair = { source, ...area, lease, permission, model: source.model.current(), ticket: state.outgoing, ref: state.ref, projects: state.projects }
+      const pair = { source, key, ...area, lease, permission, model: source.model.current(), ticket: state.outgoing, ref: state.ref, projects: state.projects }
       await idleSource(pair)
       await current(pair)
       checkSource(pair)
-      await checked('STORE', () => table.put(source.id, { ticket: pair.ticket, stage: 'reserved' }))
+      await checked('STORE', () => table.put(key, { ticket: pair.ticket, stage: 'reserved' }))
       await current(pair)
       checkSource(pair)
       const created = await checked('CREATE', () => sessions.create({ workspaceId: area.workspaceId, agentPreset: name }))
@@ -235,7 +251,7 @@ export function createRelay(ctx, progress, table, signal, store) {
       checkSource(pair)
       check(target.status === 'idle' && !target.inbox.nextTurn.length && !target.session.surface.nodes.length, 'TARGET')
       target.model.select(pair.model) // Agent-local; never change the profile default.
-      await checked('STORE', () => table.put(source.id, { ticket: pair.ticket, target: target.id, stage: 'sent' }))
+      await checked('STORE', () => table.put(key, { ticket: pair.ticket, target: target.id, stage: 'sent' }))
       await idleSource(pair)
       await current(pair)
       checkPair(pair, target)
@@ -250,6 +266,7 @@ export function createRelay(ctx, progress, table, signal, store) {
       return target
     } finally {
       starting.delete(source.id)
+      finished()
       if (!dispatched) lease?.release()
     }
   }
@@ -264,7 +281,7 @@ export function createRelay(ctx, progress, table, signal, store) {
     verify(target, latest.incoming, model)
     turnSignal?.throwIfAborted()
     const record = { ticket: pair.ticket, target: target.id, stage: 'accepted' }
-    await checked('STORE', () => table.put(pair.source.id, record))
+    await checked('STORE', () => table.put(pair.key, record))
     try {
       await current(pair)
       // The durable write may have yielded to new source-side activity that
@@ -276,7 +293,7 @@ export function createRelay(ctx, progress, table, signal, store) {
       check(pending.get(target.id) === pair && readyToAccept(stateOf(target)), 'INTERRUPTED')
       pair.turnSignal = turnSignal
     } catch (error) {
-      await checked('STORE', () => table.put(pair.source.id, { ...record, stage: 'retained' }))
+      await checked('STORE', () => table.put(pair.key, { ...record, stage: 'retained' }))
       throw error
     }
   }
@@ -304,7 +321,7 @@ export function createRelay(ctx, progress, table, signal, store) {
     const { target } = pair
     const id = pair.source.id
     try {
-      const record = table.get(id)
+      const record = table.get(pair.key)
       check(record?.stage === 'accepted' && record.target === target.id && record.ticket === state.incoming.ticket, 'RESERVATION')
       try {
         await idleSource(pair)
@@ -317,10 +334,10 @@ export function createRelay(ctx, progress, table, signal, store) {
         const result = await checked('ARCHIVE', () => ctx.workspaceController.archiveSession({ sessionId: id }))
         check(result.archivedSessionIds.includes(id), 'ARCHIVE')
       } catch (error) {
-        await table.put(id, { ...record, stage: 'retained' })
+        await table.put(pair.key, { ...record, stage: 'retained' })
         throw error
       }
-      await table.put(id, { ...record, stage: 'archived' })
+      await table.put(pair.key, { ...record, stage: 'archived' })
     } finally {
       if (pending.get(target.id) === pair) {
         pending.delete(target.id)

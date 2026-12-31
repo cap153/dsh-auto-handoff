@@ -25,12 +25,12 @@ export async function apply(ctx, config) {
 export function bindPolicy(ctx, config, progress) {
   const closing = new WeakSet()
   const relay = () => ctx.get('handoffRelay')
-  function plan(session, messages, state = progress.stateOf(session)) {
+  function plan(session, messages, state, freshTask = false) {
     const { tokenMeter } = ctx
     const { pressureTokens = 0, contextWindow } = tokenMeter.contextPressure(session)
     const pending = messages.reduce((sum, message) => sum + tokenMeter.estimateMessage(message), 0)
     const tokens = Math.max(pressureTokens, tokenMeter.measure(session).totalTokens) + pending
-    return nextNotice(state, { tokens, window: contextWindow }, relay() ? config : { ...config, autoContinue: false, offline: !!config.autoContinue })
+    return nextNotice(state, { tokens, window: contextWindow, freshTask }, relay() ? config : { ...config, autoContinue: false, offline: !!config.autoContinue })
   }
   ctx.tools.guard(({ agent, name: tool, arguments: args, parent, host }) => {
     if ([saveTool, loadTool, cleanTool].includes(tool) && (!isMain(agent) || parent || host)) return '只允许本地主会话直接交接。'
@@ -76,6 +76,11 @@ export function bindPolicy(ctx, config, progress) {
     if (!isMain(agent) || signal.aborted || decision.kind !== 'enter') return decision
     const { session } = agent, { messages } = decision
     const state = progress.stateOf(session), bridge = relay()
+    // Even repeated recovery/cleanup prompts must not consume the remaining
+    // provider headroom. Stop before spending another model request.
+    if (state.steps >= Math.max(90, config.stepLimit + 12)) {
+      throw new Error('自动交接：当前会话已达步骤保护上限，未发送新的模型请求。请新建会话继续，勿在此会话重试。')
+    }
     const resumes = messages.filter(m => m.source.kind === name && m.source.phase === 'resume')
     const human = messages.filter(m => m.source.kind === 'user')
     const append = m => ({ ...decision, messages: [...messages, m] })
@@ -134,8 +139,10 @@ export function bindPolicy(ctx, config, progress) {
       const dirs = proposed.projects ?? requestedProjects(userText(human[0]))
       if (dirs) {
         if (ctx.workingDirectory.host(session)) throw new Error('无法核实远程目录。')
-        const entries = await Promise.all(dirs.map(d => ctx.fs.lstat(d, { cwd }, signal)))
-        if (proposed.projects || entries.some(e => ['directory', 'symlink'].includes(e?.type))) {
+        // Only inferred names need a discovery pass. Explicit scopes always
+        // go through verifyProjects, which checks each directory itself.
+        const inferred = !proposed.projects && await Promise.all(dirs.map(d => ctx.fs.lstat(d, { cwd }, signal)))
+        if (proposed.projects || inferred.some(e => ['directory', 'symlink'].includes(e?.type))) {
           await verifyProjects(ctx.fs, cwd, dirs, signal)
           if (ctx.workingDirectory.get(session) !== cwd) throw new Error('工作目录已改变。')
           if (!proposed.projects) {
@@ -146,7 +153,8 @@ export function bindPolicy(ctx, config, progress) {
       }
     }
     const result = scope ? append(scope) : decision
-    const message = plan(session, result.messages, proposed)
+    const freshTask = state.ended && human.some(m => !m.source.principal) && !proposed.manual && !proposed.legacy
+    const message = plan(session, result.messages, proposed, freshTask)
     return message ? { ...result, messages: [...result.messages, message] } : result
   }, { prepend: true })
   ctx.on('agent/turn-stopping', ({ agent, signal }) => {
@@ -157,7 +165,7 @@ export function bindPolicy(ctx, config, progress) {
       if (state.outgoing && !state.unsafe) closing.add(agent)
       return
     }
-    const message = plan(agent.session, [])
+    const message = plan(agent.session, [], state)
     if (message && message.source.phase !== 'warn') agent.steer(message)
   })
   ctx.on('agent/status', ({ agent, status }) => {

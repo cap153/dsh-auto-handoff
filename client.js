@@ -51,8 +51,9 @@ window.__ModuleLoader__.load({
               if (!seen.has(receipt)) seen.set(receipt, !baseline && source && id !== source ? { selection, id } : null)
               const first = seen.get(receipt)
               if (!first) continue
-              // Once ambiguous, a receipt stays unusable even if one row disappears.
-              if (first.id !== id || first.selection !== selection || archived.includes(id) || (ticket && ticket !== receipt)) {
+              // The old send ticket can linger until a reused source catches up.
+              // Only ambiguity, navigation or archival invalidates an early receipt.
+              if (first.id !== id || first.selection !== selection || archived.includes(id)) {
                 seen.set(receipt, null)
               } else if (receipt === ticket) target = id
             }

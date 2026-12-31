@@ -68,7 +68,16 @@ class Script extends LlmAdapter {
     const info = await super.resolveModel(provider, model)
     return this.contextWindow ? { ...info, context: { contextWindow: this.contextWindow } } : info
   }
-  async *stream({ messages, tools }) {
+  async *stream({ messages, tools, system }) {
+    // Check the actual instructions on every hop, including the load-only first
+    // request. User text and tool results must not satisfy this assertion.
+    if (realPreset) {
+      const instructions = [system, ...messages.filter(m => m.role === 'system' || m.role === 'developer')
+        .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))].join('\n')
+      for (const rule of ['密钥前置拦截', '禁止用任何工具读取或搜索 .env', '隔离涉敏文件和测试夹具', '工具返回前脱敏', '不原样重试、不点撤回、不自动续接']) {
+        assert.ok(instructions.includes(rule), `missing preset instruction: ${rule}`)
+      }
+    }
     const step = calls.push(messages)
     declarations.push(tools?.map(tool => tool.name) ?? [])
     const entry = script.shift()
@@ -172,7 +181,7 @@ async function check() {
   let clock = Date.now()
   if (!realPreset) registerTools(ctx, progress, policy.config, () => clock)
   async function sourceIn({ cwd, workspace, stepLimit = 1 }, ...targetLimits) {
-    limits.push(stepLimit, ...targetLimits)
+    if (!realPreset) limits.push(stepLimit, ...targetLimits)
     const { sessionId } = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: handoff.name })
     const agent = ctx.agents.get(sessionId)
     assert.equal(resolve(ctx.workingDirectory.get(agent.session)), resolve(cwd))
@@ -185,6 +194,11 @@ async function check() {
   const tasks = () => ctx.storageDomain.get(snapshotDomain.name).table('tasks')
   const ledger = () => ctx.storageDomain.get(relay.domainSpec.name).table('transfers')
   const state = a => progress.stateOf(a.session)
+  // A reused source can have a different, older reservation under its id.
+  function transfer(agent) {
+    const ticket = state(agent).outgoing
+    return [...ledger().entries()].find(([, row]) => row.ticket === ticket)?.[1]
+  }
   const view = a => ctx.sessionProjections.getProjections(a.session).values[projectionKey]
   const loadTask = { name: loadTool }, clean = { name: cleanTool }
   const item = (todo, project) => ({ todo, project, next: ['运行导出测试。'] })
@@ -203,7 +217,7 @@ async function check() {
     assert.equal(script.length, 0, 'unexpected number of model requests')
   }
   ctx.on('workspace/session-archived', ({ sessionId }) => {
-    const record = ledger().get(sessionId)
+    const record = transfer(agents.find(a => a.id === sessionId))
     const recipient = ctx.agents.get(record.target)
     assert.equal(record.stage, 'accepted')
     assert.ok(state(recipient).verified && state(recipient).accepted)
@@ -212,8 +226,10 @@ async function check() {
     archive.push(sessionId)
   })
   async function chain(project, prompt, actions, ...targetLimits) {
-    const first = agents.length, start = calls.length, count = archive.length
-    const source = await sourceIn(project, ...targetLimits)
+    const start = calls.length, count = archive.length
+    const source = project.source ?? await sourceIn(project, ...targetLimits)
+    const first = agents.indexOf(source)
+    assert.equal(first, agents.length - 1)
     const done = Promise.withResolvers()
     const stage = ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && agent === agents[first + targetLimits.length]) done.resolve()
@@ -221,9 +237,8 @@ async function check() {
     const err = ctx.on('agent/error', ({ error }) => done.reject(error))
     script.push(...actions)
     direct(source, prompt)
-    const timeout = setTimeout(() => done.reject(new Error('未完成接力：' + JSON.stringify(agents.slice(first).map(a => [state(a).stopCode, state(a).settled, ledger().get(a.id)?.stage, results(a).map(r => r.error?.code ?? r.meta?.outcome)])))), realPreset ? 15000 : 4000)
-    try { await done.promise } finally { clearTimeout(timeout) }
-    stage(); err()
+    const timeout = setTimeout(() => done.reject(new Error('未完成接力：' + JSON.stringify(agents.slice(first).map(a => [state(a).stopCode, state(a).settled, transfer(a)?.stage, results(a).map(r => r.error?.code ?? r.meta?.outcome)])))), realPreset ? 15000 : 4000)
+    try { await done.promise } finally { clearTimeout(timeout); stage(); err() }
     const group = agents.slice(first)
     assert.equal(script.length, 0)
     assert.equal(group.length, targetLimits.length + 1)
@@ -234,8 +249,9 @@ async function check() {
         assert.equal(state(a).incoming.ref.id, state(source).ref.id)
         assert.equal(state(a).incoming.depth, i)
         assert.equal(a.model.current().model, 'fixture')
-        assert.equal(ledger().get(previous.id).target, a.id)
-        assert.equal(ledger().get(previous.id).stage, 'archived')
+        const record = transfer(previous)
+        assert.equal(record.target, a.id)
+        assert.equal(record.stage, 'archived')
         assert.ok(!a.session.ownEvents().some(e => e.type === 'user/message' && e.data.source.kind === 'user'))
         assert.equal(results(a)[0].meta.outcome, 'loaded')
       }
@@ -292,6 +308,39 @@ async function check() {
     assert.ok(state(bySteps).warned && state(bySteps).rounds === 1)
     assert.equal(tasks().size, 0)
     console.log('PASS: earlier of 80% context and 180k tokens; 78 real work steps trigger one save and archive')
+    // Finish an imported task at step 30, then use the same session twice.
+    const reused = await sourceIn(one)
+    const prior = await createSnapshots(tasks()).save(taskScope(one.workspace.id, one.cwd), doc)
+    await run(reused, manualResume(prior.id), loadTask, ...steps.slice(0, 27), complete, 'done')
+    assert.equal(state(reused).steps, 30)
+    await run(reused, 'second task', ...steps.slice(0, 29), 'done')
+    assert.equal(state(reused).steps, 60)
+    await chain({ source: reused }, 'source-only', [...steps.slice(0, 18), auto, loadTask, work, complete, 'done'], 78)
+    assert.equal(state(reused).steps, 79)
+    assert.equal(reused.session.ownEvents().filter(e => e.type === 'step/end').length, 79)
+    assert.notEqual(state(reused).ref.id, prior.id)
+    // A fresh request after the final marker must not get another 78 steps.
+    const late = await sourceIn(one)
+    await run(late, 'finish here', ...steps, complete, 'done')
+    assert.equal(state(late).steps, 80)
+    const reserved = { ticket: randomUUID(), stage: 'reserved' }
+    await ledger().put(late.id, reserved)
+    await chain({ source: late }, 'source-only', [() => {
+      assert.ok(JSON.stringify(calls.at(-1)).includes('本轮是新任务'))
+      return auto
+    }, loadTask, work, complete, 'done'], 78)
+    assert.equal(state(late).steps, 81)
+    assert.deepEqual(ledger().get(late.id), reserved)
+    assert.equal(tasks().size, 0)
+    console.log('PASS: cumulative three-turn budget and new relay after step 80 preserving a prior reservation')
+    const capped = await sourceIn(one)
+    await run(capped, 'first task', ...steps, complete, 'done')
+    for (let i = 0; i < 5; i++) await run(capped, 'already done', complete, 'done')
+    assert.equal(state(capped).steps, 90)
+    const requests = calls.length
+    await assert.rejects(run(capped, 'over budget'), /步骤保护上限/)
+    assert.equal(calls.length, requests)
+    console.log('PASS: the production cap stops a new turn before any model request')
     // No Client, no business tool and no later model output yet. Only the
     // committed receipt can trigger archival while the adapter waits here.
     const background = await sourceIn(one)

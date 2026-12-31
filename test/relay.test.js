@@ -128,7 +128,7 @@ test('read-only offer belongs to one new Agent and is released on completion, fa
 
 // Drive the actual scoped pre-step listener against the relay, including the
 // case where the notice is already projected before the first proposal.
-async function admission() {
+async function admission(options = {}) {
   const f = fixture()
   const target = await f.relay.start(f.source, config)
   const hooks = {}, trace = []
@@ -139,13 +139,29 @@ async function admission() {
   await apply({
     get: key => key === 'handoffRelay' ? bridge : undefined,
     on: (event, fn) => { hooks[event] = fn }, tools: { guard() {}, register() {} },
+    workingDirectory: f.ctx.workingDirectory,
+    tokenMeter: { contextPressure: () => ({}), measure: () => ({ totalTokens: 0 }), estimateMessage: () => 1 },
     sessionProjections: { register: () => ({ stateOf: session => session.state }) },
-  }, Config({}))
+  }, Config(options))
   const pre = messages => hooks['agent/pre-step']({
     agent: target, signal: f.controller.signal, modelSelection: target.model.current(),
   }, () => ({ kind: 'enter', messages, startsRequestSeries: true }))
   return { ...f, target, pre, trace }
 }
+
+test('the last allowed step can hand off, but another turn cannot exceed the safety cap', async () => {
+  for (const [options, cap] of [[{}, 90], [{ stepLimit: 5 }, 90], [{ stepLimit: 100 }, 112]]) {
+    const f = await admission(options)
+    const request = [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'new' }] }]
+    f.target.session.state = { ...projection.init(), steps: cap - 1, ended: true, final: true }
+    const decision = await f.pre(request)
+    assert.equal(decision.messages.at(-1).source.phase, 'work')
+    assert.match(decision.messages.at(-1).content[0].text, /本轮是新任务/)
+    f.target.session.state = tick(f.target.session.state, 'step/end')
+    await assert.rejects(f.pre(request), /步骤保护上限/)
+    assert.deepEqual(f.trace, [])
+  }
+})
 
 test('a proposed or already projected resume only verifies; acceptance waits for a complete first step', async () => {
   for (const projected of [false, true]) {
@@ -298,6 +314,54 @@ test('ambiguous creation failure retains the reservation across restart', async 
   assert.equal(attempts, 1)
   assert.equal(f.records.get(f.source.id).stage, 'reserved')
   assert.deepEqual(f.dispatched, [])
+})
+
+test('a new ticket on a reused session can dispatch once without replaying the previous reservation', async () => {
+  const f = fixture(), original = f.source.session.state
+  const first = await f.relay.start(f.source, config)
+  f.relay.forget(first)
+  const second = { ...outgoing(), steps: 82, ref: { ...original.ref, revision: randomUUID() } }
+  f.source.session.state = second
+  const target = await f.relay.start(f.source, config)
+  assert.ok(target)
+  await f.accept(target)
+  await f.relay.finish(target)
+  assert.deepEqual(f.archived, [f.source.id])
+  for (const state of [original, second]) {
+    f.source.session.state = state
+    await f.restart().start(f.source, config)
+  }
+  assert.equal(f.dispatched.length, 2)
+})
+
+test('a later ticket waits for an overlapping failed launch without replaying either ticket', async () => {
+  const f = fixture(), original = f.source.session.state
+  const creating = Promise.withResolvers(), resume = Promise.withResolvers()
+  const create = f.ctx.sessionController.create
+  f.ctx.sessionController.create = async () => {
+    creating.resolve()
+    await resume.promise
+    throw new Error('uncertain creation')
+  }
+  const failed = assert.rejects(f.relay.start(f.source, config), { handoffCode: 'CREATE' })
+  await creating.promise
+  f.ctx.sessionController.create = create
+  const second = f.agent('a').session.state
+  f.source.session.state = second
+  const attempts = [f.relay.start(f.source, config), f.relay.start(f.source, config)]
+  resume.resolve()
+  await failed
+  const targets = (await Promise.all(attempts)).filter(Boolean)
+  assert.equal(targets.length, 1)
+  assert.equal(targets[0].item.source.link.ticket, second.outgoing)
+  await f.accept(targets[0])
+  await f.relay.finish(targets[0])
+  assert.deepEqual(f.records.get(f.source.id), { ticket: original.outgoing, stage: 'reserved' })
+  for (const state of [original, second]) {
+    f.source.session.state = state
+    await f.restart().start(f.source, config)
+  }
+  assert.equal(f.dispatched.length, 1)
 })
 
 test('concurrent workspaces cannot exchange receipts, models, file contents or archive targets', async () => {

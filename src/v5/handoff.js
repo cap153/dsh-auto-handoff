@@ -144,13 +144,12 @@ function human(state, message) {
   if (message.source.principal) return { ...state, owner: false, unsafe: true, cleanup: undefined }
   if (!state.ended && (closing(state) || (state.incoming && !state.accepted))) return stop(state, 'INPUT')
   const text = userText(message), first = text.split(/\r?\n/, 1)[0].trimEnd()
-  // Never inherit another task's completion, project allowlist or write capability.
-  // Subsequent human turns can explicitly re-bind by number. Keep context pressure.
+  // Only the session budget and plan mode survive a task boundary. A warning
+  // permits an early save, so the new task must earn its own warning.
   if (state.ended || state.final || state.completed || state.failed) {
-    const reset = state.final || state.completed || state.failed
-    state = { ...initial(), planning: state.planning, steps: reset ? 0 : state.steps, warned: !reset && state.warned }
+    state = { ...initial(), planning: state.planning, steps: state.steps }
   }
-  state = { ...state, owner: true, ended: false, cleanup: undefined }
+  state = { ...state, owner: true, cleanup: undefined }
   try {
     const request = /^恢复交接任务\s+(.+)$/.exec(first)
     const preview = /^预览清理旧交接[：:](.+)$/.exec(text)
@@ -271,7 +270,7 @@ export function canConcludeSave(state, callId, meta, config) {
 
 // Only metadata is cached; neither the body nor the task ID is exposed on the client wire.
 export const projection = {
-  key: projectionKey, stateVersion: 5,
+  key: projectionKey, stateVersion: 7,
   wire: { viewSchema: z.string().nullable(), view: s => s.outgoing ? `send:${s.outgoing}` : s.accepted ? `take:${s.incoming.ticket}` : null },
   stateSchema: z.object({
     steps: z.number(), rounds: z.number(), prompts: z.number(), planning: z.boolean(), warned: z.boolean(), owner: z.boolean(), ended: z.boolean(),
@@ -367,7 +366,7 @@ export function resumeNotice(state, target) {
 export const acceptedNotice = (ticket, projects) => notice('accepted', '已核对本次交接记录。', scope(projects) + review + '目标明确就直接继续执行，不要只复述待办或等待用户再说继续。', { ticket })
 export const needsReview = s => !s.reviewed && !s.failed && !s.completed && ((s.manual && s.verified) || (s.legacy && !unread(s)))
 export const reviewNotice = (projects, stale) => notice('review', stale ? '【接手复核 · STALE】旧记录上次更新未成功。' : '接手复核。', scope(projects) + review + '核实后仅用 handoff_save 更新内部快照，旧文件不变。')
-export function nextNotice(state, { tokens, window }, config) {
+export function nextNotice(state, { tokens, window, freshTask }, config) {
   if (state.final) return
   if (state.failed && state.legacy && state.stopCode?.startsWith('FILE')) return legacyFailure((unread(state) ?? state.legacy[0]).path, state.stopCode)
   const reason = code => admissionDiagnostic({ handoffCode: code }, '源会话')
@@ -398,5 +397,8 @@ export function nextNotice(state, { tokens, window }, config) {
   }
   if (state.planning) return notice('final', '计划模式下不写入、不自动续接。', '停止工具调用，仅在对话中给出可复制的脱敏调研结论、待确认事项及下一步。')
   const items = state.projects ? `items 依次对应 ${JSON.stringify(state.projects)}，每项填 project；已验收的项目仅填 project 和 done:true。` : '有待办时 items 仅一项，project 可省略或填空字符串，done 为 false；全部验收时 items 为空数组。'
-  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${items}只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。可直接继续选 continue；无进展、待确认、受阻、仍有后台工作选 pause；全部验收且无未验证事项才选 complete。`)
+  const action = freshTask
+    ? '本轮是新任务，旧任务已隔离。不要在本会话开始开发；将本轮明确的需求、验收条件和第一步作为待办交给新会话，目标明确可执行选 continue，需澄清或受阻选 pause。'
+    : '可直接继续选 continue；无进展、待确认、受阻、仍有后台工作选 pause；全部验收且无未验证事项才选 complete。'
+  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${action}${items}只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。`)
 }

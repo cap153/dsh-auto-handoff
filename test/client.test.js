@@ -126,6 +126,23 @@ test('an early receipt can match a late sender only in the same uninterrupted vi
   }
 })
 
+test('a reused source may still show its old ticket when the new receipt arrives', () => {
+  const prior = row(`send:${randomUUID()}`)
+  for (const navigate of [false, true]) {
+    const page = observe({ old: prior })
+    page.publish({ old: prior, next: receiver })
+    assert.deepEqual(page.opened, [])
+    if (navigate) {
+      page.view.current = 'other'
+      page.publish({ old: prior, next: receiver, other: {} })
+      page.view.current = 'old'
+    }
+    page.publish({ old: sender, next: receiver })
+    page.publish({ old: sender, next: receiver })
+    assert.deepEqual(page.opened, navigate ? [] : ['next'])
+  }
+})
+
 test('an unlisted child view and an already archived target cannot be replaced or opened', () => {
   const page = observe()
   page.view.mainView = 0
