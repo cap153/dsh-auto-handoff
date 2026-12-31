@@ -10,8 +10,8 @@ const config = { autoContinue: true, maxContinuations: 0 }
 const doc = '## 待办与验收\n导出空表格。\n## 下一步\n1. 检查导出函数。'
 const tick = (state, type, data) => projection.apply(state, { type, data })
 const message = (state, data) => tick(state, 'user/message', data)
-const result = (state, id, text = '', error = false) => tick(state, 'tool/result', {
-  message: { toolCallId: id, isError: error, content: [{ type: 'text', text }] },
+const result = (state, id, error = false) => tick(state, 'tool/result', {
+  message: { toolCallId: id, isError: error, content: [] },
 })
 const call = (state, id, tool, args = {}) => tick(state, 'tool/call', {
   callId: id, name: tool, arguments: JSON.stringify(args),
@@ -195,7 +195,7 @@ test('a proposed or already projected resume only verifies; acceptance waits for
 test('no read, partial, mismatched, multiple or failed first calls never invoke accept or retry', async () => {
   for (const [code, attempt] of [['STEP', s => s], ['ARGS', s => read(s, doc, { limit: 2 })], ['DIGEST', s => read(s, doc + '!')],
     ['TOOL', s => call(s,'other','read')],
-    ['READ', s => result(call(s,'id',loadTool),'id','',true)]]) {
+    ['READ', s => result(call(s, 'id', loadTool), 'id', true)]]) {
     const f = await admission()
     await f.pre([f.target.item])
     f.target.session.state = tick(attempt(message(projection.init(), f.target.item)), 'step/end')
@@ -293,6 +293,77 @@ test('concurrent launch, duplicate idle, restart and repeated finish produce one
   assert.deepEqual(f.archived, [f.source.id])
   assert.equal(f.dispatched.length, 1)
   assert.equal(f.created.length, 1)
+})
+
+test('only a committed automatic takeover names its target, and title errors never block archive', async () => {
+  for (const mode of ['empty', 'named', 'error', 'interrupted']) {
+    const f = fixture(), writes = []
+    f.ctx.get = key => key === 'sessionTitle' && {
+      get: () => mode === 'named' ? { title: '我的标题' } : undefined,
+      rename(session, title) {
+        writes.push({ session, title })
+        if (mode === 'error') throw new Error('unavailable')
+      },
+    }
+    const target = await f.relay.start(f.source, config)
+    await f.accept(target)
+    assert.equal(writes.length, 0)
+    if (mode === 'interrupted') target.session.state = { ...target.session.state, unsafe: true }
+    await Promise.all([f.relay.finish(target), f.relay.finish(target)])
+    assert.deepEqual(f.archived, mode === 'interrupted' ? [] : [f.source.id])
+    assert.equal(writes.length, ['empty', 'error'].includes(mode) ? 1 : 0)
+    if (writes.length) {
+      assert.equal(writes[0].session, target.session)
+      assert.equal(writes[0].title, '导出空表格 · 续1')
+    }
+  }
+})
+
+test('a later revision of the same task cannot supply a title or authorize archive', async () => {
+  const f = fixture(), writes = []
+  f.ctx.get = () => ({ get: () => undefined, rename: (_, title) => writes.push(title) })
+  const target = await f.relay.start(f.source, config)
+  await f.accept(target)
+  const state = target.session.state, text = doc.replace('导出空表格', '另一个任务')
+  f.files.set('a', text)
+  target.session.state = { ...state, ref: { ...state.ref, revision: randomUUID() }, saved: snapshotInfo(text) }
+  await assert.rejects(f.relay.finish(target))
+  assert.deepEqual(writes, [])
+  assert.deepEqual(f.archived, [])
+  assert.equal(f.records.get(f.source.id).stage, 'retained')
+})
+
+test('a read miss arriving during archive checks keeps the source and skips naming', async () => {
+  const f = fixture(), writes = []
+  const target = await f.relay.start(f.source, config)
+  await f.accept(target)
+  f.ctx.get = () => ({ get: () => undefined, rename: (_, title) => writes.push(title) })
+  const inspect = f.ctx.sessionController.state
+  f.ctx.sessionController.state = request => {
+    if (request.sessionId === target.id) {
+      const reading = call(target.session.state, 'miss', 'read', { file_path: 'missing.js' })
+      target.session.state = tick(reading, 'tool/result', { message: { toolCallId: 'miss', isError: true }, error: { code: 'FS_NOT_FOUND' } })
+    }
+    return inspect(request)
+  }
+  await assert.rejects(f.relay.finish(target), { handoffCode: 'INTERRUPTED' })
+  assert.deepEqual(writes, [])
+  assert.deepEqual(f.archived, [])
+})
+
+test('synchronous title listeners cannot cancel or resume the source behind the final check', async () => {
+  for (const change of ['abort', 'resume']) {
+    const f = fixture(), stop = new AbortController()
+    const target = await f.relay.start(f.source, config)
+    await f.accept(target)
+    f.ctx.get = () => ({ get: () => undefined, rename() {
+      if (change === 'abort') stop.abort()
+      else f.source.status = 'running'
+    } })
+    await assert.rejects(f.relay.finish(target, stop.signal), { handoffCode: change === 'abort' ? 'INTERRUPTED' : 'BUSY' })
+    assert.deepEqual(f.archived, [])
+    assert.equal(f.records.get(f.source.id).stage, 'retained')
+  }
 })
 
 test('an admitted successor can confirm takeover without any further business tool', async () => {
@@ -564,7 +635,7 @@ test('only a missing project read can recover on a later successful work step', 
 })
 
 test('errors, questions and cancellation prevent archive even alongside a successful tool', async () => {
-  for (const stop of [s => result(call(s, 'bad', 'pwsh'), 'bad', '', true), s => call(s, 'ask', 'ask_user_question'),
+  for (const stop of [s => result(call(s, 'bad', 'pwsh'), 'bad', true), s => call(s, 'ask', 'ask_user_question'),
     s => tick(s, 'turn/end', { reason: { kind: 'aborted' } }), s => tick(s, 'turn/end', { reason: { kind: 'error' } })]) {
     const f = fixture()
     const target = await f.relay.start(f.source, config)

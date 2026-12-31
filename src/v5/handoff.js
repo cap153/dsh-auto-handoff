@@ -102,7 +102,10 @@ export function prepare(args, projects) {
   if (status === 'complete') return open.length ? undefined : { complete: true }
   if (!open.length) return
   const section = (title, get) => {
-    const rows = open.filter(get).map(i => (projects ? `【${i.project}】` : '') + get(i))
+    const rows = open.map(i => {
+      const body = get(i)
+      return body && (projects ? `【${i.project}】${body}` : body)
+    }).filter(Boolean)
     return rows.length ? `## ${title}\n${rows.join('\n')}` : ''
   }
   const text = [section(headings[0], i => i.todo), section(headings[1], i => i.next.map((s, n) => `${n + 1}. ${s}`).join('\n')),
@@ -400,5 +403,5 @@ export function nextNotice(state, { tokens, window, freshTask }, config) {
   const action = freshTask
     ? '本轮是新任务，旧任务已隔离。不要在本会话开始开发；将本轮明确的需求、验收条件和第一步作为待办交给新会话，目标明确可执行选 continue，需澄清或受阻选 pause。'
     : '可直接继续选 continue；无进展、待确认、受阻、仍有后台工作选 pause；全部验收且无未验证事项才选 complete。'
-  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${action}${items}只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。`)
+  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${action}${items}待办首句用简短白话写清要做什么，用作新会话标题。只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。`)
 }

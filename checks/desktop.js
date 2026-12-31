@@ -111,6 +111,7 @@ async function check() {
     const options = key === 'sandbox-policy' ? { mode } : key === 'plan-mode' ? planning.config : {}
     await mount(key, options)
   }
+  await mount('session-title', { fallbackMaxWords: 8, fallbackMaxBytes: 96, maxTitleBytes: 120 })
   const adapter = new Script()
   ctx.llm.registerAdapter(['offline'], adapter)
   const failures = []
@@ -199,7 +200,9 @@ async function check() {
     const ticket = state(agent).outgoing
     return [...ledger().entries()].find(([, row]) => row.ticket === ticket)?.[1]
   }
-  const view = a => ctx.sessionProjections.getProjections(a.session).values[projectionKey]
+  const projections = a => ctx.sessionProjections.getProjections(a.session).values
+  const view = a => projections(a)[projectionKey]
+  const title = a => projections(a).title
   const loadTask = { name: loadTool }, clean = { name: cleanTool }
   const item = (todo, project) => ({ todo, project, next: ['运行导出测试。'] })
   const save = (status, ...items) => ({ name: saveTool, args: { status, items } })
@@ -252,6 +255,9 @@ async function check() {
         const record = transfer(previous)
         assert.equal(record.target, a.id)
         assert.equal(record.stage, 'archived')
+        assert.equal(a.session.ownEvents().filter(e => e.type === 'session/title').length, 1)
+        assert.equal(title(a), ctx.sessionTitle.get(a.session).title)
+        assert.ok(title(a).endsWith(` · 续${i}`))
         assert.ok(!a.session.ownEvents().some(e => e.type === 'user/message' && e.data.source.kind === 'user'))
         assert.equal(results(a)[0].meta.outcome, 'loaded')
       }
@@ -278,12 +284,16 @@ async function check() {
     assert.equal(tasks().size, 0)
     assert.deepEqual(await readdir(one.cwd), ['fixture.txt'])
     console.log(`PASS: ${mode} real preset, provider usage reaches 180k, save directly ends source, archive and completion`)
-    const [early, middle] = await chain(one, 'source-only', [
+    const [early, middle, last] = await chain(one, 'source-only', [
       { ...work, inputTokens: 165000 }, auto, loadTask, { ...work, inputTokens: 180001 },
       save('continue', { todo: '缺少下一步', next: [] }), save('continue', item('核实空表。')),
       loadTask, work, complete, 'done',
     ], 78, 78)
     assert.ok(state(early).warned && !state(early).rounds)
+    assert.equal(title(early), 'source-only')
+    assert.equal(title(middle), '检查表头 · 续1')
+    assert.equal(title(last), '核实空表 · 续2')
+    assert.ok(!JSON.stringify(calls.at(-1)).includes(title(last)))
     assert.ok(results(middle).at(-2).message.isError && state(middle).settled)
     assert.equal(tasks().size, 0)
     console.log('PASS: save at token warning, correct a rejected draft on hop two, both sources archived')
@@ -354,6 +364,7 @@ async function check() {
       await archived.promise
       assert.equal(state(target).steps, 1)
       assert.equal(state(target).worked, false)
+      assert.equal(title(target), '检查表头 · 续1')
       assert.equal(view(target), view(background).replace('send:', 'take:'))
       answered.resolve(target)
       return 'text only'
@@ -418,7 +429,9 @@ async function check() {
   await run(moved, manualResume(ref.id), loadTask, 'stop')
   assert.ok(state(moved).failed && results(moved)[0].message.isError)
   const manual = await sourceIn({ ...two, stepLimit: 78 })
+  ctx.sessionTitle.rename(manual.session, '手动恢复')
   await run(manual, manualResume(ref.id), loadTask, work, save('pause', item('剩余测试。')), 'updated')
+  assert.equal(title(manual), '手动恢复')
   assert.notEqual(state(manual).ref.revision, ref.revision)
   assert.equal(tasks().size, 1)
   assert.ok(tasks().get(ref.id).text.includes('剩余测试'))
@@ -435,6 +448,8 @@ async function check() {
   const hops = await chain(one, multi, ['ok', save('continue', item('A目标', 'A'), item('B目标', 'B')),
     loadTask, bWork, save('continue', aDone, item('B剩余', 'B')), loadTask, bWork, save('complete', bDone), 'done'], 2, 78)
   assert.deepEqual(state(hops[2]).incoming.projects, ['B'])
+  assert.equal(title(hops[1]), 'A目标等2项 · 续1')
+  assert.equal(title(hops[2]), 'B剩余 · 续2')
   assert.ok(!JSON.stringify(calls.at(-1)).includes('A目标'))
   assert.equal(await readFile(join(one.cwd, file), 'utf8'), doc)
   assert.deepEqual(await readdir(join(one.cwd, 'A')), [])

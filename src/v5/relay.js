@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { admissionDiagnostic, atThreshold, canRelay, digest, isMain, loadTool, name, prepare, projection, readyToAccept, requireAdmission as check, resumeNotice } from './handoff.js'
+import { handoffTitle } from './title.js'
 import { file, fingerprint, hash } from './projects.js'
 import { verifyLegacy, verifyProjects } from './records.js'
 import { createSnapshots, snapshotDomain, taskScope } from './snapshots.js'
@@ -129,12 +130,12 @@ export function createRelay(ctx, progress, table, signal, store) {
     check(status.active && !status.pendingInput.length && Array.isArray(status.queue), 'TARGET')
     check(!status.queue.length, status.queue.every(item => item?.placement === 'context') ? 'CONTEXT' : 'TARGET')
   }
-  async function current(pair, state = stateOf(pair.source)) {
-    await checked('DIRECTORY', () => verifyProjects(ctx.fs, pair.cwd, state.projects, signal))
-    check(state.ref?.id === pair.ref.id, 'SNAPSHOT')
-    const row = await checked('SNAPSHOT', () => store.acquire(pair.scope, state.ref.id, state.ref.revision))
+  // Only the revision reserved at dispatch can be used to load, name or archive.
+  async function current(pair) {
+    await checked('DIRECTORY', () => verifyProjects(ctx.fs, pair.cwd, pair.projects, signal))
+    const row = await checked('SNAPSHOT', () => store.acquire(pair.scope, pair.ref.id, pair.ref.revision))
     try {
-      check(digest(row.text) === state.saved?.digest && isDeepStrictEqual(row.projects, state.projects), 'SNAPSHOT')
+      check(digest(row.text) === pair.digest && isDeepStrictEqual(row.projects, pair.projects), 'SNAPSHOT')
       return row.text
     } finally { row.release() }
   }
@@ -232,7 +233,8 @@ export function createRelay(ctx, progress, table, signal, store) {
     let lease, dispatched = false
     try {
       lease = await acquire(area, state.ref.id, state.ref.revision)
-      const pair = { source, key, ...area, lease, permission, model: source.model.current(), ticket: state.outgoing, ref: state.ref, projects: state.projects }
+      const pair = { source, key, ...area, lease, permission, model: source.model.current(), ticket: state.outgoing,
+        ref: state.ref, digest: state.saved.digest, projects: state.projects }
       await idleSource(pair)
       await current(pair)
       checkSource(pair)
@@ -305,32 +307,49 @@ export function createRelay(ctx, progress, table, signal, store) {
     pair.lease.release()
     pair.restoreTools()
   }
+  function readyToArchive(state) {
+    return state.accepted && state.verified && state.missedReadStep === undefined && !state.unsafe && !state.planning && !state.failed
+  }
   async function finish(target, turnSignal) {
     const pair = pending.get(target.id)
     if (!pair || pair.target !== target) return
     if (pair.archiving) return pair.archiving
-    const state = stateOf(target)
-    if (!state.accepted || !state.verified || state.missedReadStep !== undefined || state.unsafe || state.planning || state.failed) {
+    if (!readyToArchive(stateOf(target))) {
       if (target.status === 'idle') forget(target)
       return
     }
-    pair.archiving = archive(pair, state, turnSignal ?? pair.turnSignal)
+    pair.archiving = archive(pair, turnSignal ?? pair.turnSignal)
     return pair.archiving
   }
-  async function archive(pair, state, turnSignal) {
+  function nameTarget(session, text, incoming) {
+    // The native title service is optional. Its synchronous get/rename keeps a
+    // manual rename authoritative, without a second request or a chat message.
+    try {
+      const titles = ctx.get?.('sessionTitle')
+      if (titles && !titles.get(session)) titles.rename(session, handoffTitle(text, incoming))
+    } catch { ctx.logger?.warn('自动交接：未能设置新会话标题，继续交接。') }
+  }
+  async function archive(pair, turnSignal) {
     const { target } = pair
     const id = pair.source.id
+    function checkLive() {
+      const latest = stateOf(target)
+      check(pending.get(target.id) === pair && !turnSignal?.aborted && readyToArchive(latest) &&
+        isDeepStrictEqual(latest.ref, pair.ref) && isDeepStrictEqual(latest.incoming, pair.link), 'INTERRUPTED')
+      checkPair(pair, target)
+    }
     try {
       const record = table.get(pair.key)
-      check(record?.stage === 'accepted' && record.target === target.id && record.ticket === state.incoming.ticket, 'RESERVATION')
+      check(record?.stage === 'accepted' && record.target === target.id && record.ticket === pair.ticket, 'RESERVATION')
       try {
         await idleSource(pair)
-        await current(pair, state)
+        const text = await current(pair)
         await checkTarget(target)
-        const latest = stateOf(target)
-        check(pending.get(target.id) === pair && !turnSignal?.aborted && latest.accepted && !latest.unsafe &&
-          !latest.planning && !latest.failed && isDeepStrictEqual(latest.ref, state.ref), 'INTERRUPTED')
-        checkPair(pair, target)
+        checkLive()
+        nameTarget(target.session, text, pair.link)
+        // rename publishes a synchronous session event. Listeners can cancel
+        // the turn, dispose the pair or resume the source before we return.
+        checkLive()
         const result = await checked('ARCHIVE', () => ctx.workspaceController.archiveSession({ sessionId: id }))
         check(result.archivedSessionIds.includes(id), 'ARCHIVE')
       } catch (error) {
