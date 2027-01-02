@@ -143,11 +143,103 @@ async function admission(options = {}) {
     tokenMeter: { contextPressure: () => ({}), measure: () => ({ totalTokens: 0 }), estimateMessage: () => 1 },
     sessionProjections: { register: () => ({ stateOf: session => session.state }) },
   }, Config(options))
-  const pre = messages => hooks['agent/pre-step']({
-    agent: target, signal: f.controller.signal, modelSelection: target.model.current(),
+  const pre = (messages, agent = target) => hooks['agent/pre-step']({
+    agent, signal: f.controller.signal, modelSelection: agent.model.current(),
   }, () => ({ kind: 'enter', messages, startsRequestSeries: true }))
-  return { ...f, target, pre, trace }
+  return { ...f, target, pre, trace, hooks }
 }
+
+test('normal input and warning still enter, but the driver gets an exception for unopened handoff claims', async () => {
+  const f = await admission()
+  const human = { source: { kind: 'user' }, content: [{ type: 'text', text: 'update' }] }
+  const work = nextNotice({ ...projection.init(), steps: 78 }, { tokens: 1 }, Config({}))
+  for (const warned of [true, false]) {
+    f.target.session.state = { ...projection.init(), owner: true, warned }
+    const decision = await f.pre([human])
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages[0], human)
+    assert.equal(decision.startsRequestSeries, true)
+  }
+  // DSH returns the unopened claim on throw; a `reject` would settle it.
+  for (const messages of [[human, work], [work, human]]) {
+    await assert.rejects(f.pre(messages), /原会话队列/)
+    assert.equal(messages.length, 2)
+  }
+  f.target.session.state = message(f.target.session.state, work)
+  await assert.rejects(f.pre([human]), /原会话队列/)
+  f.target.session.state = { ...outgoing(), ended: false }
+  await assert.rejects(f.pre([human]), /原会话队列/)
+  assert.equal((await f.pre([])).kind, 'reject')
+  f.hooks['agent/turn-stopping']({ agent: f.target, signal: f.controller.signal })
+  f.target.session.state = tick(f.target.session.state, 'turn/end', { reason: { kind: 'completed' } })
+  await assert.rejects(f.pre([human]), /原会话队列/)
+  assert.deepEqual(f.trace, [])
+})
+
+test('idle cleanup retires only the returned plugin notice, never replacement or unrelated input', async () => {
+  for (const stage of ['work', 'resume']) {
+    for (const replaced of [false, true]) {
+      const f = await admission()
+      const human = { id: randomUUID(), source: { kind: 'user' }, content: [] }
+      const notice = stage === 'work' ? nextNotice({ ...projection.init(), steps: 78 }, {}, Config({})) : f.target.item
+      await assert.rejects(f.pre([notice, human]), /原会话队列|INPUT/)
+      const other = { ...notice, id: randomUUID() }
+      const returned = replaced ? { ...human, id: notice.id } : notice
+      const inbox = f.target.inbox
+      inbox.nextTurn = [human, other]
+      inbox.nextStep = [returned]
+      const removed = []
+      inbox.remove = id => removed.push(id)
+      const status = status => f.hooks['agent/status']({ agent: f.target, status })
+      status('running')
+      assert.deepEqual(removed, [])
+      status('idle')
+      status('idle')
+      assert.deepEqual(removed, replaced ? [] : [notice.id])
+      assert.deepEqual(inbox.nextTurn, [human, other])
+    }
+  }
+})
+
+test('while a transfer is pending both sides return late input, never forward it or archive', async () => {
+  const human = { source: { kind: 'user' }, content: [] }
+  for (const afterRead of [false, true]) {
+    const f = await admission()
+    await assert.rejects(f.pre([human], f.source), /原会话队列/)
+    if (afterRead) f.target.session.state = tick(read(message(projection.init(), f.target.item)), 'step/end')
+    await assert.rejects(f.pre(afterRead ? [human] : [f.target.item, human]), /INPUT/)
+    assert.equal(f.relay.transferring(f.source), false)
+    assert.equal(f.dispatched.length, 1)
+    assert.deepEqual(f.archived, [])
+    assert.deepEqual(f.trace, [])
+    assert.equal((await f.pre([human], f.source)).kind, 'enter')
+  }
+})
+
+test('the source admission guard ends on acceptance, failure, cancellation or expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 })
+  for (const action of ['accept', 'forget', 'cancel', 'expire']) {
+    const f = await admission()
+    assert.equal(f.relay.transferring(f.source), true)
+    assert.equal(f.relay.transferring(f.target), false)
+    if (action === 'accept') await f.accept(f.target)
+    if (action === 'forget') f.relay.forget(f.target)
+    if (action === 'cancel') f.controller.abort()
+    if (action === 'expire') t.mock.timers.tick(300001)
+    assert.equal(f.relay.transferring(f.source), false, action)
+  }
+  const f = fixture()
+  const ready = Promise.withResolvers(), resume = Promise.withResolvers()
+  f.ctx.sessionController.create = async () => { ready.resolve(); await resume.promise; throw new Error() }
+  const launch = f.relay.start(f.source, config)
+  await ready.promise
+  assert.equal(f.relay.transferring(f.source), true)
+  t.mock.timers.tick(15001)
+  assert.equal(f.relay.transferring(f.source), false)
+  resume.resolve()
+  await assert.rejects(launch)
+  assert.deepEqual(f.dispatched, [])
+})
 
 test('the last allowed step can hand off, but another turn cannot exceed the safety cap', async () => {
   for (const [options, cap] of [[{}, 90], [{ stepLimit: 5 }, 90], [{ stepLimit: 100 }, 112]]) {

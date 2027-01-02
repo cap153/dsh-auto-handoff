@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import * as handoff from '@local/dsh-auto-handoff/preset'
 import { registerTools } from '../src/v5/tools.js'
+import { inputProjection } from '../src/v5/protocol.js'
 import { completeText, digest, file, resumeText, projection, projectionKey, loadTool, saveTool, cleanTool, manualResume } from '../src/v5/handoff.js'
 import { renderIndex } from '../src/v5/projects.js'
 import { createSnapshots, retentionMs, snapshotDomain, taskScope } from '../src/v5/snapshots.js'
@@ -202,6 +203,7 @@ async function check() {
   }
   const projections = a => ctx.sessionProjections.getProjections(a.session).values
   const view = a => projections(a)[projectionKey]
+  const input = a => projections(a)[inputProjection.key]
   const title = a => projections(a).title
   const loadTask = { name: loadTool }, clean = { name: cleanTool }
   const item = (todo, project) => ({ todo, project, next: ['运行导出测试。'] })
@@ -255,6 +257,10 @@ async function check() {
         const record = transfer(previous)
         assert.equal(record.target, a.id)
         assert.equal(record.stage, 'archived')
+        const [phase, at, ticket] = input(previous).split(':')
+        assert.equal(phase, 'wait')
+        assert.ok(Number(at) > 0 && Number(at) <= Date.now())
+        assert.equal(ticket, record.ticket)
         assert.equal(a.session.ownEvents().filter(e => e.type === 'session/title').length, 1)
         assert.equal(title(a), ctx.sessionTitle.get(a.session).title)
         assert.ok(title(a).endsWith(` · 续${i}`))
@@ -263,6 +269,7 @@ async function check() {
       }
     }
     assert.equal(view(group.at(-1)), view(group.at(-2)).replace('send:', 'take:'))
+    assert.equal(input(group.at(-1)), null)
     assert.equal(declarations.slice(start).filter(t => t.length === 1 && t[0] === loadTool).length, targetLimits.length)
     assert.ok(!JSON.stringify(calls.at(-1)).includes('source-only'))
     assert.ok(state(group.at(-1)).completed)
@@ -272,7 +279,10 @@ async function check() {
   if (realPreset) {
     const full = save('continue', { ...item('检查表头。'), done: false, project: '', context: '' })
     const [source] = await chain(one, 'source-only', [
-      { ...work, inputTokens: 180001 }, full, loadTask, work, complete, 'done',
+      { ...work, inputTokens: 180001 },
+      () => { assert.match(input(agents.at(-1)), /^write:\d+$/); return full },
+      () => { assert.match(input(agents.at(-1)), /^read:\d+:/); return loadTask },
+      () => { assert.equal(input(agents.at(-1)), null); return work }, complete, 'done',
     ], 78)
     assert.equal(state(source).rounds, 1)
     assert.equal(state(source).steps, 2, 'successful handoff needs no extra source request')
@@ -285,7 +295,8 @@ async function check() {
     assert.deepEqual(await readdir(one.cwd), ['fixture.txt'])
     console.log(`PASS: ${mode} real preset, provider usage reaches 180k, save directly ends source, archive and completion`)
     const [early, middle, last] = await chain(one, 'source-only', [
-      { ...work, inputTokens: 165000 }, auto, loadTask, { ...work, inputTokens: 180001 },
+      { ...work, inputTokens: 165000 }, () => { assert.equal(input(agents.at(-1)), null); return auto },
+      loadTask, { ...work, inputTokens: 180001 },
       save('continue', { todo: '缺少下一步', next: [] }), save('continue', item('核实空表。')),
       loadTask, work, complete, 'done',
     ], 78, 78)
@@ -569,15 +580,47 @@ async function check() {
   assert.ok(state(pending).completed && !script.length && !tasks().size)
   console.log('PASS: real 30-day sweep removes idle only, protecting running, leased and queued tasks')
 
+  // Exercise the real driver: an exception before step/start must return the
+  // exact unconsumed user message, not just abort the transfer.
+  const late = () => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'late update' }] })
+  function returned(agent, message) {
+    const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+    assert.equal(queued.filter(m => m.id === message.id).length, 1)
+    assert.equal(queued.filter(m => m.source.kind === handoff.name).length, 0)
+    assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), [message.id])
+    assert.ok(!agent.session.ownEvents().some(e => e.type === 'user/message' && e.data.id === message.id))
+  }
+  for (const delivery of ['steer', 'followup']) {
+    const interrupted = await sourceIn(two), update = late()
+    script.push('ok', () => {
+      assert.match(input(interrupted), /^write:\d+$/)
+      interrupted[delivery](update)
+      return auto
+    })
+    direct(interrupted, '中途补充')
+    await interrupted.whenIdle()
+    assert.equal(script.length, 0)
+    returned(interrupted, update)
+    if (delivery === 'steer') assert.match(input(interrupted), /^failed:\d+$/)
+    else assert.equal(input(interrupted), null)
+    assert.ok(!state(interrupted).settled && !transfer(interrupted))
+    console.log(`PASS: source ${delivery} returned to queue before the next step`)
+  }
+
   // Inject changes after a real target read, while the host rechecks admission.
   // Close storage last: both acceptance and the next source save must fail closed.
-  for (const issue of ['permission', 'queue', 'cancel', 'storage']) {
+  for (const issue of ['permission', 'queue', 'before-read', 'steer', 'cancel', 'storage']) {
     const source = await sourceIn(two, 78)
     const count = agents.length, archived = archive.length, before = failures.length
-    const done = Promise.withResolvers()
+    const done = Promise.withResolvers(), steering = late()
     let injected = false
     const stop = ctx.on('agent/status', ({ agent, status }) => {
-      if (status === 'idle' && agent === agents[count]) done.resolve(agent)
+      if (agent !== agents[count]) return
+      if (status === 'idle') done.resolve(agent)
+      else if (issue === 'before-read' && !injected) {
+        injected = true
+        agent.steer(steering)
+      }
     })
     const change = ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
       const target = agents[count]
@@ -592,14 +635,24 @@ async function check() {
       return next()
     })
     const deadline = setTimeout(() => done.reject(new Error(`target not idle: ${issue}`)), 5000)
-    script.push('ok', auto, loadTask)
+    script.push('ok', auto)
+    if (issue !== 'before-read') script.push(() => {
+      if (issue === 'steer') {
+        injected = true
+        agents[count].steer(steering)
+      }
+      return loadTask
+    })
     direct(source, '检查错误路径')
     let target
     try { target = await done.promise } finally { clearTimeout(deadline); stop(); change() }
     assert.ok(injected, issue)
     assert.equal(script.length, 0, issue)
-    assert.equal(results(target)[0].meta.outcome, 'loaded')
+    if (issue === 'before-read') assert.equal(results(target).length, 0)
+    else assert.equal(results(target)[0].meta.outcome, 'loaded')
     assert.ok(!state(target).accepted && !state(target).worked && !view(target), issue)
+    assert.equal(input(target).split(':')[0], 'failed')
+    if (issue === 'steer' || issue === 'before-read') returned(target, steering)
     assert.equal(archive.length, archived)
     assert.ok(!ctx.workspaceRegistry.archivedSessionIds.includes(source.id))
     assert.ok(['sent', 'retained'].includes(ledger().get(source.id)?.stage))

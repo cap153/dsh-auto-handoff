@@ -2,19 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { completeText, digest, dir, fingerprint, hash, naturalGroup, normalize, projectList, registration } from './projects.js'
 import { isRecord, legacyPath, legacyReadArgs, legacyRequest, observeLegacy, unread } from './records.js'
+import { name, saveTool, loadTool, cleanTool, uuid, ref, transfer, closing } from './protocol.js'
 export { completeText, digest, file } from './projects.js'
 export { isRecord, resumeText } from './records.js'
 
-export const name = 'auto-handoff'
+export { name, saveTool, loadTool, cleanTool }
 // The wire key also identifies this generation to the client.
 export const projectionKey = 'localAutoHandoffV5'
-export const saveTool = 'handoff_save', loadTool = 'handoff_load', cleanTool = 'handoff_cleanup'
 export const manualResume = id => `恢复交接任务 ${id}`
-const uuid = z.string().uuid()
-const ref = z.object({ id: uuid, revision: uuid }).strict()
 const info = z.object({ digest: fingerprint, progress: fingerprint, blocked: z.boolean() })
-const transfer = z.object({ ticket: uuid, target: z.string().min(1), ref, digest: fingerprint, projects: projectList.optional(),
-  depth: z.number().int().positive(), recent: z.array(fingerprint).min(1).max(8) }).strict()
 const legacy = z.array(z.object({ path: z.string().refine(legacyPath), digest: fingerprint.optional(), seen: z.boolean().optional(), done: z.boolean().optional() })).min(1).max(9)
 const cleanup = z.union([z.object({ paths: z.array(z.string().refine(legacyPath)).min(1).max(16) }), z.object({ confirm: uuid })])
 const receipt = z.object({ outcome: z.enum(['loaded', 'saved', 'complete']), ref: ref.optional(), digest: fingerprint.optional(),
@@ -132,7 +128,6 @@ function relayStop(state, config) {
 }
 export const canRelay = (state, config) => !relayStop(state, config)
 export const atThreshold = state => state.warned || state.rounds > 0
-const closing = state => state.rounds > 0 || state.written || state.pending.some(call => call.kind === 'save')
 export function isMain(agent) {
   const h = agent?.session?.header
   return !!h && !h.origin && !h.parentSession && !h.delegationDepth && !h.isSeeded && !agent.session.inheritedEventCount

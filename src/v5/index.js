@@ -1,5 +1,6 @@
 // Keep this preset and its Host entry in the same protocol-specific module graph.
 import schema from '@deepseek-ai/schemastery'
+import { closing } from './protocol.js'
 import { acceptedNotice, admissionDiagnostic, cleanTool, guard, isMain, isRecord, legacyFailure, loadTool, name, needsReview, nextNotice, operationPaths, projection,
   readyToAccept, requireAdmission as check, reviewNotice, saveTool, scopeNotice, userText } from './handoff.js'
 import { requestedProjects } from './projects.js'
@@ -23,8 +24,29 @@ export async function apply(ctx, config) {
 }
 
 export function bindPolicy(ctx, config, progress) {
-  const closing = new WeakSet()
+  const launchWhenIdle = new WeakSet()
+  const abandoned = new WeakMap()
   const relay = () => ctx.get('handoffRelay')
+  // A pre-step exception returns the entire claim, including our own notice.
+  // After rollback that notice can no longer run: the reservation is gone or
+  // the save was interrupted. Keep only its identity, never the user's input.
+  function abandon(agent, notices) {
+    for (const { id, source } of notices) {
+      if (!id || source.kind !== name || source.protocol !== 5 || !['work', 'resume'].includes(source.phase)) continue
+      if (!abandoned.has(agent)) abandoned.set(agent, new Map())
+      abandoned.get(agent).set(id, source.phase)
+    }
+  }
+  function retireNotices(agent) {
+    const stale = abandoned.get(agent)
+    if (!stale) return
+    abandoned.delete(agent)
+    const { inbox } = agent
+    for (const [id, phase] of stale) {
+      const pending = inbox.nextTurn.find(m => m.id === id) ?? inbox.nextStep.find(m => m.id === id)
+      if (pending?.source.kind === name && pending.source.protocol === 5 && pending.source.phase === phase) inbox.remove(id)
+    }
+  }
   function plan(session, messages, state, freshTask = false) {
     const { tokenMeter } = ctx
     const { pressureTokens = 0, contextWindow } = tokenMeter.contextPressure(session)
@@ -83,6 +105,16 @@ export function bindPolicy(ctx, config, progress) {
     }
     const resumes = messages.filter(m => m.source.kind === name && m.source.phase === 'resume')
     const human = messages.filter(m => m.source.kind === 'user')
+    // A send may already be in transit when the browser sees the input lock.
+    // Throw BEFORE step/start: the driver returns unopened claims to the queue.
+    // A normal `reject` would settle those claims, losing the user's message.
+    // A formal notice steered at turn-stopping may share its first claim with
+    // new input. A queued next turn can also start before the first idle event.
+    const startingSave = messages.some(({ source }) => source.kind === name && source.protocol === 5 && source.phase === 'work')
+    if (human.length && (startingSave || (!state.ended && closing(state)) || launchWhenIdle.has(agent) || bridge?.transferring?.(agent))) {
+      if (startingSave) abandon(agent, messages)
+      throw new Error('交接时收到新消息，已暂停自动续接。请检查原会话队列和接手状态，确认没有其他会话执行后再继续，勿重复发送。')
+    }
     const append = m => ({ ...decision, messages: [...messages, m] })
     if (resumes.length || (state.incoming && !state.accepted && !(state.ended && human.length))) {
       let phase = state.steps ? '首步读取' : '读取前'
@@ -103,6 +135,7 @@ export function bindPolicy(ctx, config, progress) {
         signal.throwIfAborted()
         return append(acceptedNotice(state.incoming.ticket, state.projects))
       } catch (error) {
+        abandon(agent, resumes)
         bridge?.forget(agent)
         signal.throwIfAborted()
         throw new Error(`自动接手未通过校验，已保留原会话。${admissionDiagnostic(error, phase)}。请检查活动会话及任务编号。`)
@@ -162,7 +195,7 @@ export function bindPolicy(ctx, config, progress) {
     const state = progress.stateOf(agent.session)
     if (state.final) {
       ctx.get('goals')?.disarm(agent)
-      if (state.outgoing && !state.unsafe) closing.add(agent)
+      if (state.outgoing && !state.unsafe) launchWhenIdle.add(agent)
       return
     }
     const message = plan(agent.session, [], state)
@@ -170,7 +203,8 @@ export function bindPolicy(ctx, config, progress) {
   })
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !isMain(agent)) return
-    const bridge = relay(), launch = closing.delete(agent)
+    try { retireNotices(agent) } catch { ctx.logger.warn('自动交接：未能移除失效的内部提示，请检查消息队列。') }
+    const bridge = relay(), launch = launchWhenIdle.delete(agent)
     if (!bridge) return
     bridge.release(agent)
     void bridge.finish(agent).then(() => launch && bridge.start(agent, config)).catch(bridge.warn)

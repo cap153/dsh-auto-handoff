@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { inputProjection } from './protocol.js'
 import { admissionDiagnostic, atThreshold, canRelay, digest, isMain, loadTool, name, prepare, projection, readyToAccept, requireAdmission as check, resumeNotice } from './handoff.js'
 import { handoffTitle } from './title.js'
 import { file, fingerprint, hash } from './projects.js'
@@ -229,7 +230,7 @@ export function createRelay(ctx, progress, table, signal, store) {
     const area = location(source), permission = ctx.permissionPresets.current(source.session)
     check(permission && permission !== 'custom', 'PERMISSION')
     const { promise, resolve: finished } = Promise.withResolvers()
-    starting.set(source.id, { ticket: state.outgoing, done: promise })
+    starting.set(source.id, { ticket: state.outgoing, done: promise, until: Date.now() + 15000 })
     let lease, dispatched = false
     try {
       lease = await acquire(area, state.ref.id, state.ref.revision)
@@ -261,6 +262,7 @@ export function createRelay(ctx, progress, table, signal, store) {
         target.inbox.nextStep.every(m => m.source.kind === 'working-directory'), 'TARGET')
       const message = resumeNotice(state, target.id)
       pair.link = structuredClone(message.source.link)
+      pair.until = Date.now() + 300000
       pair.restoreTools = offerLoadOnly(target, signal)
       pending.set(target.id, pair)
       try { target.followup(message) } catch { forget(target); check(false, 'SEND') }
@@ -381,11 +383,23 @@ export function createRelay(ctx, progress, table, signal, store) {
       return true
     })
   }
-  return { start, verify, accept, finish, warn, forget, release, load, save, location, sweep }
+  function transferring(agent) {
+    // Bound the extra admission guard too. A late launch still has to prove
+    // source idleness and a settled, unchanged ticket before it can proceed.
+    if (signal.aborted) return false
+    const now = Date.now()
+    if (starting.get(agent.id)?.until > now) return true
+    for (const pair of pending.values()) {
+      if (pair.source === agent && !pair.archiving && pair.until > now && !stateOf(pair.target).accepted) return true
+    }
+    return false
+  }
+  return { start, verify, accept, finish, warn, forget, release, load, save, location, sweep, transferring }
 }
 
 export async function apply(ctx) {
   const progress = await ctx.sessionProjections.register(projection)
+  await ctx.sessionProjections.register(inputProjection)
   const lifetime = new AbortController()
   const open = async spec => {
     const domain = await ctx.storageDomain.open(spec)
