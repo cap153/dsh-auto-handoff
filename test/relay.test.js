@@ -84,7 +84,13 @@ function fixture() {
     } },
   }
   const controller = new AbortController()
-  const store = { async acquire(scope,id,revision) { return {ref:{id,revision},text:files.get(refs.get(id)),release(){}} } }
+  const store = { async acquire(scope, id, revision) {
+    let released = false
+    return { ref: { id, revision }, text: files.get(refs.get(id)), release() {
+      assert.ok(!released, 'snapshot lease released twice')
+      released = true
+    } }
+  } }
   const restart = (tasks = store) => createRelay(ctx, progress, table, controller.signal, tasks)
   const relay = restart(), source = agent('a')
   async function accept(target, text = doc) {
@@ -330,6 +336,16 @@ test('admission errors distinguish pre-read from post-read checks without disclo
   }
 })
 
+test('resume notices keep the hop count internal on consecutive handoffs', () => {
+  const first = resumeNotice(outgoing(), 'middle')
+  const second = resumeNotice({ ...outgoing(), incoming: first.source.link }, 'last')
+  for (const [index, notice] of [first, second].entries()) {
+    assert.equal(notice.source.link.depth, index + 1)
+    assert.equal(notice.source.summary, '自动续接')
+    assert.match(notice.content[0].text, /^<system-reminder>\n自动续接\n首步只调用一次 handoff_load/)
+  }
+})
+
 test('default unlimited relay still requires work, changed tasks, owner consent and a safe snapshot', () => {
   assert.equal(Config({}).autoContinue, true)
   assert.equal(Config({}).maxContinuations, 0)
@@ -388,8 +404,9 @@ test('concurrent launch, duplicate idle, restart and repeated finish produce one
 })
 
 test('only a committed automatic takeover names its target, and title errors never block archive', async () => {
-  for (const mode of ['empty', 'named', 'error', 'interrupted']) {
+  for (const mode of ['empty', 'legacy', 'named', 'error', 'interrupted']) {
     const f = fixture(), writes = []
+    if (mode !== 'legacy') f.source.session.state.saved.title = '验证 v2.0 导出'
     f.ctx.get = key => key === 'sessionTitle' && {
       get: () => mode === 'named' ? { title: '我的标题' } : undefined,
       rename(session, title) {
@@ -403,10 +420,10 @@ test('only a committed automatic takeover names its target, and title errors nev
     if (mode === 'interrupted') target.session.state = { ...target.session.state, unsafe: true }
     await Promise.all([f.relay.finish(target), f.relay.finish(target)])
     assert.deepEqual(f.archived, mode === 'interrupted' ? [] : [f.source.id])
-    assert.equal(writes.length, ['empty', 'error'].includes(mode) ? 1 : 0)
+    assert.equal(writes.length, ['empty', 'legacy', 'error'].includes(mode) ? 1 : 0)
     if (writes.length) {
       assert.equal(writes[0].session, target.session)
-      assert.equal(writes[0].title, '导出空表格 · 续1')
+      assert.equal(writes[0].title, mode === 'legacy' ? '交接任务' : '验证 v2.0 导出')
     }
   }
 })

@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { inputProjection } from './protocol.js'
 import { admissionDiagnostic, atThreshold, canRelay, digest, isMain, loadTool, name, prepare, projection, readyToAccept, requireAdmission as check, resumeNotice } from './handoff.js'
-import { handoffTitle } from './title.js'
 import { file, fingerprint, hash } from './projects.js'
 import { verifyLegacy, verifyProjects } from './records.js'
 import { createSnapshots, snapshotDomain, taskScope } from './snapshots.js'
@@ -29,7 +28,7 @@ async function checked(code, operation) {
 function sameModel(a, b) {
   return !!a?.provider && !!a.model && a.provider === b?.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
 }
-function pathKey(cwd, dir = '.') {
+function pathKey(cwd, dir) {
   const path = resolve(cwd, dir)
   return process.platform === 'win32' ? path.toLowerCase() : path
 }
@@ -74,7 +73,7 @@ export function createRelay(ctx, progress, table, signal, store) {
     return { workspaceId, cwd, scope: taskScope(workspaceId, cwd) }
   }
   function claim(id, cwd, projects) {
-    const keys = ['task:' + id, ...[cwd, ...(projects ?? []).map(d => resolve(cwd, d))].map(d => 'dir:' + pathKey(d))]
+    const keys = ['task:' + id, ...['.', ...(projects ?? [])].map(dir => 'dir:' + pathKey(cwd, dir))]
     // A lease moves from the sender to the recipient. Reopening the sender
     // must not let it borrow or release the recipient's reservation.
     check(keys.every(key => !busy.has(key)), 'BUSY')
@@ -231,11 +230,11 @@ export function createRelay(ctx, progress, table, signal, store) {
     check(permission && permission !== 'custom', 'PERMISSION')
     const { promise, resolve: finished } = Promise.withResolvers()
     starting.set(source.id, { ticket: state.outgoing, done: promise, until: Date.now() + 15000 })
-    let lease, dispatched = false
+    let lease
     try {
       lease = await acquire(area, state.ref.id, state.ref.revision)
       const pair = { source, key, ...area, lease, permission, model: source.model.current(), ticket: state.outgoing,
-        ref: state.ref, digest: state.saved.digest, projects: state.projects }
+        ref: state.ref, digest: state.saved.digest, projects: state.projects, title: state.saved.title }
       await idleSource(pair)
       await current(pair)
       checkSource(pair)
@@ -265,13 +264,13 @@ export function createRelay(ctx, progress, table, signal, store) {
       pair.until = Date.now() + 300000
       pair.restoreTools = offerLoadOnly(target, signal)
       pending.set(target.id, pair)
+      lease = undefined // The pending pair now owns it, including on dispatch failure.
       try { target.followup(message) } catch { forget(target); check(false, 'SEND') }
-      dispatched = true
       return target
     } finally {
       starting.delete(source.id)
       finished()
-      if (!dispatched) lease?.release()
+      lease?.release()
     }
   }
   async function accept(target, state, model, turnSignal) {
@@ -323,12 +322,12 @@ export function createRelay(ctx, progress, table, signal, store) {
     pair.archiving = archive(pair, turnSignal ?? pair.turnSignal)
     return pair.archiving
   }
-  function nameTarget(session, text, incoming) {
+  function nameTarget(session, title = '交接任务') {
     // The native title service is optional. Its synchronous get/rename keeps a
     // manual rename authoritative, without a second request or a chat message.
     try {
       const titles = ctx.get?.('sessionTitle')
-      if (titles && !titles.get(session)) titles.rename(session, handoffTitle(text, incoming))
+      if (titles && !titles.get(session)) titles.rename(session, title)
     } catch { ctx.logger?.warn('自动交接：未能设置新会话标题，继续交接。') }
   }
   async function archive(pair, turnSignal) {
@@ -345,10 +344,10 @@ export function createRelay(ctx, progress, table, signal, store) {
       check(record?.stage === 'accepted' && record.target === target.id && record.ticket === pair.ticket, 'RESERVATION')
       try {
         await idleSource(pair)
-        const text = await current(pair)
+        await current(pair)
         await checkTarget(target)
         checkLive()
-        nameTarget(target.session, text, pair.link)
+        nameTarget(target.session, pair.title)
         // rename publishes a synchronous session event. Listeners can cancel
         // the turn, dispose the pair or resume the source before we return.
         checkLive()

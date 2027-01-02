@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { projection, guard, saveTool, loadTool, cleanTool, manualResume, prepare, nextNotice, isMain, canRelay, canConcludeSave } from '../src/v5/handoff.js'
-import { handoffTitle } from '../src/v5/title.js'
 const config = { autoContinue: true, stepLimit: 78, tokenLimit: 180000 }
 const tick = (s,type,data) => projection.stateSchema.parse(JSON.parse(JSON.stringify(projection.apply(s,{type,data}))))
 const user = (text,s=projection.init()) => tick(s,'user/message',{source:{kind:'user'},content:[{type:'text',text}]})
@@ -55,40 +54,33 @@ test('three turns share one step budget even after a terminal task and a project
     assert.equal(projection.init().steps, 0)
   }
 })
-test('sidebar titles use only a short readable opening clause from the remaining work', () => {
-  function title(todo) {
-    const { text } = prepare({ status: 'continue', items: [{ todo, next: ['核实测试'], context: '旧任务说明' }] })
-    return handoffTitle(text, { depth: 2 })
-  }
-  assert.equal(title('请继续修复空表导出，验收时检查表头。'), '修复空表导出 · 续2')
-  assert.equal(title('1. 任务：优化搜索筛选。另一件事。'), '优化搜索筛选 · 续2')
-  assert.equal(title('Fix  search. Run tests.'), 'Fix search · 续2')
-  assert.equal(title('修复 HTTP 404 响应。'), '修复 HTTP 404 响应 · 续2')
-  const long = title('修复导出空表时表头缺失并补充多个格式的回归测试')
-  assert.match(long, /^修复导出.*… · 续2$/)
-  assert.ok([...long].length <= 21)
-  for (const unsafe of ['检查 src/backups/report.js', `核实 ${randomUUID()}`, '检查工单 12345678', '修复\u202e异常',
-    '核对编号 １２３４５６', '核对编号 ١٢٣٤٥٦', '检查工单 123-456-789', '核实 123 456', '更新 ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲ']) {
-    assert.equal(title(unsafe), '交接任务 · 续2')
+test('a model title survives projection replay without changing snapshot content or progress', () => {
+  const original = prepare(args)
+  for (const title of ['1.5倍速播放卡顿', '适配 0.4.0-rc.2', '升级 v10.20.30', '继续修复导出，检查表头。', '𠮷'.repeat(16)]) {
+    const draft = { ...args, title }
+    assert.deepEqual(prepare(draft), { ...original, saved: { ...original.saved, title } })
+    const call = tick(start, 'tool/call', { name: saveTool, arguments: JSON.stringify(draft), callId: 'call' })
+    const state = tick(call, 'tool/result', { message: { toolCallId: 'call' }, meta })
+    assert.equal(state.saved.title, title)
   }
 })
 
-test('a title never folds a second line into the first task', () => {
-  for (const separator of ['\n', '\r\n', '\r', '\u0085', '\u2028', '\u2029']) {
-    const todo = `核对导出结果${separator}其他说明`
-    const { text } = prepare({ status: 'continue', items: [{ todo, next: ['验证'] }] })
-    assert.equal(handoffTitle(text, { depth: 1 }), '核对导出结果 · 续1')
+test('missing, long or unsafe titles never block a save or borrow text from the task', () => {
+  const original = prepare(args)
+  assert.equal(original.saved.title, undefined)
+  for (const title of [' ', '\u3164', '字'.repeat(17), '检查 src/a.js', '检查 a.js', '修复\u202e异常', '两行\n内容',
+    '核对编号 １２３４５６', '核对编号 ١٢٣٤٥٦', '检查工单 123-456', '核实 123 456', '核实 123.456',
+    '核实 123,456', '核实 (123)456', '核实 123\ufe0f456', '核实 v123456']) {
+    assert.deepEqual(prepare({ ...args, title }), original)
   }
 })
 
-test('a new title skips completed projects and counts only remaining ones', () => {
-  const open = (project, todo) => ({ project, todo, next: ['检查结果'] })
-  const { text, projects } = prepare({ status: 'continue', items: [
-    { project: 'A', done: true }, open('B', '修复搜索分页。'), open('C', '检查图片缩放。'),
-  ] }, ['A', 'B', 'C'])
-  assert.equal(handoffTitle(text, { depth: 3, projects }), '修复搜索分页等2项 · 续3')
-  assert.equal(handoffTitle(text.replaceAll('\n', '\r\n'), { depth: 3, projects }), '修复搜索分页等2项 · 续3')
-  assert.equal(handoffTitle(text, { depth: 3, projects: ['A', 'C'] }), '交接任务等2项 · 续3')
+test('non-actionable drafts do not retain a sidebar label', () => {
+  const title = '核实导出'
+  const blocked = { ...args, items: [{ ...args.items[0], context: '待用户确认' }] }
+  for (const draft of [{ ...args, status: 'pause' }, blocked, { status: 'complete' }]) {
+    assert.deepEqual(prepare({ ...draft, title }), prepare(draft))
+  }
 })
 
 test('a warning belongs to the current task, not the next direct request', () => {

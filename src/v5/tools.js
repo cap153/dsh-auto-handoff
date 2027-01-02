@@ -10,9 +10,10 @@ const object = (properties, required = []) => ({ type: 'object', properties, req
 const noArgs = object({})
 const parameters = object({
   status: { ...string, enum: ['continue', 'pause', 'complete'], description: '有可执行待办选 continue；阻塞、无进展、待确认或仍在运行选 pause；全部验收才选 complete。' },
+  title: { ...string, description: 'continue 时用一个侧栏标题概括剩余工作，最多 16 字，不含续接次数、路径、编号或隐私。' },
   items: { type: 'array', description: '普通任务一项，全部完成时省略。指定目录时按提示顺序逐项目提交，不得缺项。', items: object({
     project: { ...string, description: '普通任务留空，否则填已登记目录名。' }, done: { type: 'boolean', description: '未完成填 false；已验收项目填 true，仅保留项目名。' },
-    todo: { ...string, description: '未完成项及通过条件。首句用 6～16 字白话概括动作和对象，如「修复空表导出。」自动续接时用作侧栏标题，不含路径、编号或隐私。' }, next: { ...strings, description: '1 至 3 个下一步操作。' },
+    todo: { ...string, description: '未完成项及通过条件。' }, next: { ...strings, description: '1 至 3 个下一步操作。' },
     context: { ...string, description: '可选，区分用户明确要求和已核实事实。不要把助手的建议或推测当作用户限制。' },
   }) },
 }, ['status'])

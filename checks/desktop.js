@@ -70,6 +70,11 @@ class Script extends LlmAdapter {
     return this.contextWindow ? { ...info, context: { contextWindow: this.contextWindow } } : info
   }
   async *stream({ messages, tools, system }) {
+    if (realPreset && !calls.length) {
+      const fields = tools.find(t => t.name === saveTool).parameters.properties
+      assert.equal(fields.title?.type, 'string')
+      assert.doesNotMatch(fields.items.items.properties.todo.description, /首句|标题/)
+    }
     // Check the actual instructions on every hop, including the load-only first
     // request. User text and tool results must not satisfy this assertion.
     if (realPreset) {
@@ -208,7 +213,8 @@ async function check() {
   const loadTask = { name: loadTool }, clean = { name: cleanTool }
   const item = (todo, project) => ({ todo, project, next: ['运行导出测试。'] })
   const save = (status, ...items) => ({ name: saveTool, args: { status, items } })
-  const complete = save('complete'), auto = save('continue', item('检查表头。'))
+  const proceed = (title, ...items) => ({ name: saveTool, args: { status: 'continue', title, items } })
+  const complete = save('complete'), auto = proceed('检查表头', item('检查表头。'))
   const paused = save('pause', item('检查表头。'))
   const work = { ...write('verified'), path: 'fixture.txt' }
   const direct = (agent, prompt) => agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
@@ -261,10 +267,16 @@ async function check() {
         assert.equal(phase, 'wait')
         assert.ok(Number(at) > 0 && Number(at) <= Date.now())
         assert.equal(ticket, record.ticket)
-        assert.equal(a.session.ownEvents().filter(e => e.type === 'session/title').length, 1)
+        const events = a.session.ownEvents()
+        assert.equal(events.filter(e => e.type === 'session/title').length, 1)
         assert.equal(title(a), ctx.sessionTitle.get(a.session).title)
-        assert.ok(title(a).endsWith(` · 续${i}`))
-        assert.ok(!a.session.ownEvents().some(e => e.type === 'user/message' && e.data.source.kind === 'user'))
+        assert.doesNotMatch(title(a), /· 续\d+$/)
+        const messages = events.filter(e => e.type === 'user/message').map(e => e.data)
+        const resumes = messages.filter(m => m.source.phase === 'resume')
+        assert.equal(resumes.length, 1)
+        assert.equal(resumes[0].source.summary, '自动续接')
+        assert.match(resumes[0].content[0].text, /^<system-reminder>\n自动续接\n/)
+        assert.ok(!messages.some(m => m.source.kind === 'user'))
         assert.equal(results(a)[0].meta.outcome, 'loaded')
       }
     }
@@ -278,7 +290,7 @@ async function check() {
   const [one, two] = projects
   if (realPreset) {
     const full = save('continue', { ...item('检查表头。'), done: false, project: '', context: '' })
-    const [source] = await chain(one, 'source-only', [
+    const [source, unnamed] = await chain(one, 'source-only', [
       { ...work, inputTokens: 180001 },
       () => { assert.match(input(agents.at(-1)), /^write:\d+$/); return full },
       () => { assert.match(input(agents.at(-1)), /^read:\d+:/); return loadTask },
@@ -286,6 +298,7 @@ async function check() {
     ], 78)
     assert.equal(state(source).rounds, 1)
     assert.equal(state(source).steps, 2, 'successful handoff needs no extra source request')
+    assert.equal(title(unnamed), '交接任务')
     assert.match(results(source).at(-1).message.content[0].text, /自动续接.*恢复交接任务/)
     for (const name of [loadTool, saveTool, cleanTool]) {
       assert.equal(declarations[0].filter(t => t === name).length, 1, name)
@@ -294,17 +307,21 @@ async function check() {
     assert.equal(tasks().size, 0)
     assert.deepEqual(await readdir(one.cwd), ['fixture.txt'])
     console.log(`PASS: ${mode} real preset, provider usage reaches 180k, save directly ends source, archive and completion`)
+    // The title is sidebar metadata, not a message or part of the next snapshot.
+    const rawTodo = '核实 CSV 空表。'
     const [early, middle, last] = await chain(one, 'source-only', [
       { ...work, inputTokens: 165000 }, () => { assert.equal(input(agents.at(-1)), null); return auto },
       loadTask, { ...work, inputTokens: 180001 },
-      save('continue', { todo: '缺少下一步', next: [] }), save('continue', item('核实空表。')),
+      proceed('无效草稿', { todo: '缺少下一步', next: [] }), proceed('验证 v2.0.1 导出', item(rawTodo)),
       loadTask, work, complete, 'done',
     ], 78, 78)
     assert.ok(state(early).warned && !state(early).rounds)
     assert.equal(title(early), 'source-only')
-    assert.equal(title(middle), '检查表头 · 续1')
-    assert.equal(title(last), '核实空表 · 续2')
-    assert.ok(!JSON.stringify(calls.at(-1)).includes(title(last)))
+    assert.equal(title(middle), '检查表头')
+    assert.equal(title(last), '验证 v2.0.1 导出')
+    const lastRequest = JSON.stringify(calls.at(-1))
+    assert.ok(lastRequest.includes(rawTodo))
+    assert.ok(!lastRequest.includes(title(last)))
     assert.ok(results(middle).at(-2).message.isError && state(middle).settled)
     assert.equal(tasks().size, 0)
     console.log('PASS: save at token warning, correct a rejected draft on hop two, both sources archived')
@@ -375,7 +392,7 @@ async function check() {
       await archived.promise
       assert.equal(state(target).steps, 1)
       assert.equal(state(target).worked, false)
-      assert.equal(title(target), '检查表头 · 续1')
+      assert.equal(title(target), '检查表头')
       assert.equal(view(target), view(background).replace('send:', 'take:'))
       answered.resolve(target)
       return 'text only'
@@ -456,11 +473,11 @@ async function check() {
   await writeFile(join(one.cwd, file), doc)
   const bWork = { ...work, path: 'B/fixture.txt' }
   const aDone = { project: 'A', done: true }, bDone = { project: 'B', done: true }
-  const hops = await chain(one, multi, ['ok', save('continue', item('A目标', 'A'), item('B目标', 'B')),
-    loadTask, bWork, save('continue', aDone, item('B剩余', 'B')), loadTask, bWork, save('complete', bDone), 'done'], 2, 78)
+  const hops = await chain(one, multi, ['ok', proceed('统一导出格式', item('A目标', 'A'), item('B目标', 'B')),
+    loadTask, bWork, proceed('验证剩余表头', aDone, item('B剩余', 'B')), loadTask, bWork, save('complete', bDone), 'done'], 2, 78)
   assert.deepEqual(state(hops[2]).incoming.projects, ['B'])
-  assert.equal(title(hops[1]), 'A目标等2项 · 续1')
-  assert.equal(title(hops[2]), 'B剩余 · 续2')
+  assert.equal(title(hops[1]), '统一导出格式')
+  assert.equal(title(hops[2]), '验证剩余表头')
   assert.ok(!JSON.stringify(calls.at(-1)).includes('A目标'))
   assert.equal(await readFile(join(one.cwd, file), 'utf8'), doc)
   assert.deepEqual(await readdir(join(one.cwd, 'A')), [])

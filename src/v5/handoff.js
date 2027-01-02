@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { completeText, digest, dir, fingerprint, hash, naturalGroup, normalize, projectList, registration } from './projects.js'
 import { isRecord, legacyPath, legacyReadArgs, legacyRequest, observeLegacy, unread } from './records.js'
 import { name, saveTool, loadTool, cleanTool, uuid, ref, transfer, closing } from './protocol.js'
+import { isSafeTitle } from './title.js'
 export { completeText, digest, file } from './projects.js'
 export { isRecord, resumeText } from './records.js'
 
@@ -10,7 +11,8 @@ export { name, saveTool, loadTool, cleanTool }
 // The wire key also identifies this generation to the client.
 export const projectionKey = 'localAutoHandoffV5'
 export const manualResume = id => `恢复交接任务 ${id}`
-const info = z.object({ digest: fingerprint, progress: fingerprint, blocked: z.boolean() })
+const sidebarTitle = z.string().trim().refine(isSafeTitle).optional()
+const info = z.object({ digest: fingerprint, progress: fingerprint, blocked: z.boolean(), title: sidebarTitle })
 const legacy = z.array(z.object({ path: z.string().refine(legacyPath), digest: fingerprint.optional(), seen: z.boolean().optional(), done: z.boolean().optional() })).min(1).max(9)
 const cleanup = z.union([z.object({ paths: z.array(z.string().refine(legacyPath)).min(1).max(16) }), z.object({ confirm: uuid })])
 const receipt = z.object({ outcome: z.enum(['loaded', 'saved', 'complete']), ref: ref.optional(), digest: fingerprint.optional(),
@@ -86,29 +88,30 @@ const item = z.preprocess(value => {
   return row
 }, z.union([z.object({ project: dir, done: z.literal(true) }).strict(),
   z.object({ project: dir.optional(), todo: field, next: z.array(field).min(1).max(3), context: field.optional() }).strict()]))
-const draft = z.object({ status: z.enum(['continue', 'pause', 'complete']), items: z.array(item).max(8).default([]) }).strict()
+const draft = z.object({ status: z.enum(['continue', 'pause', 'complete']), title: sidebarTitle.catch(undefined), items: z.array(item).max(8).default([]) }).strict()
 // One ordered submission is one atomic revision. No model-chosen task IDs, paths or digests.
 export function prepare(args, projects) {
   const parsed = draft.safeParse(args)
   if (!parsed.success) return
-  const { status, items } = parsed.data
+  const { status, title, items } = parsed.data
   if (projects ? !dirsMatch(items.map(i => i.project), projects) :
     items.length !== (status === 'complete' ? 0 : 1) || items[0]?.project) return
   const open = items.filter(i => !i.done)
   if (status === 'complete') return open.length ? undefined : { complete: true }
   if (!open.length) return
-  const section = (title, get) => {
+  const section = (heading, get) => {
     const rows = open.map(i => {
       const body = get(i)
       return body && (projects ? `【${i.project}】${body}` : body)
     }).filter(Boolean)
-    return rows.length ? `## ${title}\n${rows.join('\n')}` : ''
+    return rows.length ? `## ${heading}\n${rows.join('\n')}` : ''
   }
   const text = [section(headings[0], i => i.todo), section(headings[1], i => i.next.map((s, n) => `${n + 1}. ${s}`).join('\n')),
     section(headings[2], i => i.context)].filter(Boolean).join('\n')
   const saved = snapshotInfo(text)
   if (!saved) return
   if (status === 'pause') saved.blocked = true
+  if (!saved.blocked && title) saved.title = title
   return { text, saved, ...(projects && { projects: open.map(i => i.project) }) }
 }
 
@@ -204,7 +207,7 @@ function toolCall(state, data) {
     // The guard rejects these drafts before storage. A corrected draft must
     // still be eligible on later hops, unlike a failed or ambiguous write.
     if (!data) return pending({ kind: 'invalid-save' })
-    if (state.pending.length || guard(state, tool, args)) return stop(state, 'CONFLICT')
+    if (state.pending.length || policyIssue(state, tool, args)) return stop(state, 'CONFLICT')
     const { text, ...metadata } = data
     return pending({ kind: 'save', ...metadata })
   }
@@ -268,7 +271,7 @@ export function canConcludeSave(state, callId, meta, config) {
 
 // Only metadata is cached; neither the body nor the task ID is exposed on the client wire.
 export const projection = {
-  key: projectionKey, stateVersion: 7,
+  key: projectionKey, stateVersion: 9,
   wire: { viewSchema: z.string().nullable(), view: s => s.outgoing ? `send:${s.outgoing}` : s.accepted ? `take:${s.incoming.ticket}` : null },
   stateSchema: z.object({
     steps: z.number(), rounds: z.number(), prompts: z.number(), planning: z.boolean(), warned: z.boolean(), owner: z.boolean(), ended: z.boolean(),
@@ -313,6 +316,12 @@ export function operationPaths(tool, args) {
   return []
 }
 export function guard(state, tool, args, cwd = null) {
+  const issue = policyIssue(state, tool, args, cwd)
+  if (issue) return issue
+  if (tool === saveTool && !prepare(args, state.projects)) return '检查项目顺序、待办与验收、1～3 个下一步、敏感信息和总长度（4000 字符）。'
+}
+// Replay already prepared the draft to distinguish rejected arguments from a failed write.
+function policyIssue(state, tool, args, cwd) {
   if (state.final || state.written || state.failed || state.completed || state.cleanupResult) return '本次交接已结束，请直接回复用户。'
   if (state.cleanup) return tool === cleanTool && empty(args) && !state.planning ? undefined : '清理仅接受本轮用户的专用指令，计划模式不可清理。'
   if (loading(state) || state.incoming && !state.accepted) {
@@ -329,7 +338,6 @@ export function guard(state, tool, args, cwd = null) {
     if (state.planning || !state.owner || !(atThreshold(state) || state.ref || state.legacy)) return '仅在执行模式下交接或更新已接手的任务。'
     if ((state.manual || state.legacy) && (!state.reviewed || !state.worked)) return '手动接手后须先核实工作区实际进度。'
     if (state.incoming && !state.worked && args?.status === 'complete') return '接手后须先完成实际核验，不能仅凭快照确认完成。'
-    if (!prepare(args, state.projects)) return '检查项目顺序、待办与验收、1～3 个下一步、敏感信息和总长度（4000 字符）。'
     return
   }
   if (state.rounds) return '交接中仅允许 handoff_save，不要调用文件工具。'
@@ -359,7 +367,7 @@ export const scopeNotice = dirs => notice('scope', '本次交接范围已核实�
 export function resumeNotice(state, target) {
   const link = { ticket: state.outgoing, target, ref: state.ref, digest: state.saved.digest, ...(state.projects && { projects: state.projects }),
     depth: (state.incoming?.depth ?? 0) + 1, recent: [...(state.incoming?.recent ?? []), state.saved.progress].slice(-8) }
-  return notice('resume', `自动续接 · 第 ${link.depth} 次`, '首步只调用一次 handoff_load，无参数。等待核对通过再汇报或工作，不是新的授权。', { link })
+  return notice('resume', '自动续接', '首步只调用一次 handoff_load，无参数。等待核对通过再汇报或工作，不是新的授权。', { link })
 }
 export const acceptedNotice = (ticket, projects) => notice('accepted', '已核对本次交接记录。', scope(projects) + review + '目标明确就直接继续执行，不要只复述待办或等待用户再说继续。', { ticket })
 export const needsReview = s => !s.reviewed && !s.failed && !s.completed && ((s.manual && s.verified) || (s.legacy && !unread(s)))
@@ -398,5 +406,5 @@ export function nextNotice(state, { tokens, window, freshTask }, config) {
   const action = freshTask
     ? '本轮是新任务，旧任务已隔离。不要在本会话开始开发；将本轮明确的需求、验收条件和第一步作为待办交给新会话，目标明确可执行选 continue，需澄清或受阻选 pause。'
     : '可直接继续选 continue；无进展、待确认、受阻、仍有后台工作选 pause；全部验收且无未验证事项才选 complete。'
-  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${action}${items}待办首句用简短白话写清要做什么，用作新会话标题。只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。`)
+  return notice('work', `自动交接：${usage}，停止开发。`, `本步仅调用 handoff_save。${action}${items}续接时填写 title。只写剩余待办、验收条件、下一步和必要上下文，脱敏，禁止追加历史。用户要求只记录用户明确说过的内容，不能把助手建议写成用户限制。`)
 }
